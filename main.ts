@@ -41,11 +41,22 @@ const FLOOR_FRAC = 0.25;
 /** Breakdown guard: EMA span in bars and the drop under it that exits everything. */
 const GUARD_SPAN = 100;
 const GUARD_DROP = 0.015;
-/** Pace overlay: bars without a fill before a pace trade is due... */
-const PACE_PERIOD = 15;
-/** ...tightened to this when the trailing 240-bar fill count runs low. */
-const PACE_PERIOD_LOW = 9;
-const PACE_LOW_COUNT = 16;
+/**
+ * Pace overlay. The race window is the first 240 batches of any run and its
+ * guardrails ask for 20 fills there, so the overlay works hard early:
+ * a pace trade is due every PACE_PERIOD bars without a fill, sells only
+ * into a small 3-bar spike and buys only into a small 3-bar dip (forced
+ * after PACE_FORCE bars regardless), and a pace sell is re-bought on a
+ * shorter fuse so exposure does not sag. Past the opening 240 batches the
+ * dev gate is what matters and friction is waste: the overlay slows to a
+ * rare heartbeat.
+ */
+const PACE_OPEN_BARS = 240;
+const PACE_PERIOD = 10;
+const PACE_RESTORE_PERIOD = 6;
+const PACE_FORCE = 18;
+const PACE_TILT = 0.0003;
+const PACE_LATE_PERIOD = 90;
 /** Pace slice: the minimum buy the rules count, 100 USDC in quote units. */
 const PACE_AMT = 100_000_000n;
 /** Every order caps its fill this far past the close it was decided on. */
@@ -79,6 +90,8 @@ let lastFillSeq = -1_000_000;
 const fillTrail: [number, number][] = [];
 /** Which side the pace overlay tries first next time. */
 let paceNext: 'sell' | 'buy' = 'sell';
+/** The last few closes, for the pace overlay's 3-bar tilt. */
+const recentCloses: number[] = [];
 /** The kind of order sent on the previous batch, so its fill can be classified. */
 let pendingKind: 'core' | 'grid' | 'pace' | 'exit' | null = null;
 
@@ -138,6 +151,8 @@ await runBars({
     if (bar === undefined) return [];
     const close = Number(bar.c);
     stepEma(close);
+    recentCloses.push(close);
+    if (recentCloses.length > 4) recentCloses.shift();
     if (state.warmingUp) return [];
 
     const { caps, fees } = state.hello;
@@ -199,13 +214,21 @@ await runBars({
       return [order];
     }
 
-    // Pace overlay: keep the trailing fill count healthy with minimum-size
-    // alternating slices. A pace fill never moves the grid reference.
-    const trailingFills = fillTrail.reduce((a, [, n]) => a + n, 0);
-    const period = trailingFills < PACE_LOW_COUNT ? PACE_PERIOD_LOW : PACE_PERIOD;
+    // Pace overlay: minimum-size alternating slices that never move the
+    // grid reference. In the opening stretch a trade is due every
+    // PACE_PERIOD bars without a fill (PACE_RESTORE_PERIOD when the last
+    // pace trade was a sell, so the slice is bought back promptly), gated
+    // by the 3-bar tilt unless PACE_FORCE bars have already passed. Late
+    // in a long window only a rare heartbeat remains.
+    const opening = state.seq < PACE_OPEN_BARS;
+    const period = opening
+      ? (paceNext === 'buy' ? PACE_RESTORE_PERIOD : PACE_PERIOD)
+      : PACE_LATE_PERIOD;
     if (sinceFill >= period) {
-      const canSell = posValue - PACE_AMT >= floorValue;
-      const canBuy = state.cash >= PACE_AMT && posValue + PACE_AMT <= (equity * 98n) / 100n;
+      const r3 = recentCloses.length === 4 ? close / recentCloses[0]! - 1 : 0;
+      const forced = !opening || sinceFill >= PACE_FORCE;
+      const canSell = posValue - PACE_AMT >= floorValue && (forced || r3 >= PACE_TILT);
+      const canBuy = state.cash >= PACE_AMT && posValue + PACE_AMT <= (equity * 99n) / 100n && (forced || r3 <= -PACE_TILT);
       const trySell = (): SellInput | null => {
         if (!canSell) return null;
         paceNext = 'buy';

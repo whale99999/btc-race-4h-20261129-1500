@@ -52,11 +52,17 @@ const GUARD_DROP = 0.015;
  * rare heartbeat.
  */
 const PACE_OPEN_BARS = 240;
-const PACE_PERIOD = 10;
-const PACE_RESTORE_PERIOD = 6;
-const PACE_FORCE = 18;
+const PACE_PERIOD = 14;
+const PACE_RESTORE_PERIOD = 8;
+const PACE_FORCE = 22;
 const PACE_TILT = 0.0003;
 const PACE_LATE_PERIOD = 90;
+/**
+ * A pace sell only trims exposure above this share of equity: the pace
+ * slice is a satellite around the core, never the core itself, so the
+ * overlay cannot sell the position down and strand the drift.
+ */
+const PACE_SELL_FLOOR_FRAC = 0.78;
 /** Pace slice: the minimum buy the rules count, 100 USDC in quote units. */
 const PACE_AMT = 100_000_000n;
 /** Every order caps its fill this far past the close it was decided on. */
@@ -227,7 +233,8 @@ await runBars({
     if (sinceFill >= period) {
       const r3 = recentCloses.length === 4 ? close / recentCloses[0]! - 1 : 0;
       const forced = !opening || sinceFill >= PACE_FORCE;
-      const canSell = posValue - PACE_AMT >= floorValue && (forced || r3 >= PACE_TILT);
+      const paceFloor = (equity * BigInt(Math.round(PACE_SELL_FLOOR_FRAC * 10_000))) / 10_000n;
+      const canSell = posValue - PACE_AMT >= paceFloor && (forced || r3 >= PACE_TILT);
       const canBuy = state.cash >= PACE_AMT && posValue + PACE_AMT <= (equity * 99n) / 100n && (forced || r3 <= -PACE_TILT);
       const trySell = (): SellInput | null => {
         if (!canSell) return null;

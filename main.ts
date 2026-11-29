@@ -52,9 +52,9 @@ const GUARD_DROP = 0.015;
  * rare heartbeat.
  */
 const PACE_OPEN_BARS = 240;
-const PACE_PERIOD = 11;
+const PACE_PERIOD = 9;
 const PACE_RESTORE_PERIOD = 7;
-const PACE_FORCE = 16;
+const PACE_FORCE = 14;
 const PACE_TILT = 0.0003;
 const PACE_LATE_PERIOD = 90;
 /**

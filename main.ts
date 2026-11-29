@@ -90,18 +90,46 @@ function qtyForQuote(state: BarsState, quoteUnits: bigint, price: bigint): bigin
   return num / den;
 }
 
+/**
+ * The quantity to sell for a target quote amount. The plain inversion
+ * truncates twice (quantity, then its value back), which can land a hair
+ * under the target — under the 100 USDC minimum that reads as
+ * below_min_notional and the sell is refused. So aim 3% over the target
+ * and then verify with the shim's own value: bump the quantity until its
+ * value at the close clears the target, never past what is held.
+ */
+function sellQtyFor(state: BarsState, target: bigint, price: bigint, heldQty: bigint): bigint {
+  let qty = qtyForQuote(state, (target * 103n) / 100n, price);
+  if (qty > heldQty) qty = heldQty;
+  while (qty < heldQty && state.value(SYMBOL, qty, price) < target) {
+    const bump = qty / 100n + 1n;
+    qty = qty + bump > heldQty ? heldQty : qty + bump;
+  }
+  return qty;
+}
+
 await runBars({
   onBatch(state: BarsState, batch: Batch) {
     // Classify the fills this batch carries: they answer last batch's order.
     let filledHere = 0;
+    let rejectedHere = false;
     for (const f of batch.fills) {
-      if (f.status !== 'filled' || f.client_id.startsWith('_')) continue;
+      if (f.client_id.startsWith('_')) continue;
+      if (f.status === 'rejected') {
+        rejectedHere = true;
+        continue;
+      }
       filledHere++;
       if (pendingKind === 'grid' || pendingKind === 'core') gridRef = Number(f.price);
     }
     if (filledHere > 0) {
       lastFillSeq = state.seq;
       fillTrail.push([state.seq, filledHere]);
+    } else if (rejectedHere) {
+      // A refused order restarts the drought clocks: the strategy re-sends
+      // on a persistent signal, but the pace overlay must not spam a fresh
+      // attempt every bar while the market keeps refusing it.
+      lastFillSeq = state.seq;
     }
     while (fillTrail.length > 0 && fillTrail[0]![0] <= state.seq - 240) fillTrail.shift();
     pendingKind = null;
@@ -159,7 +187,7 @@ await runBars({
       if (posValue - amt < floorValue) amt = posValue - floorValue;
       if (amt >= minNotional) {
         pendingKind = 'grid';
-        const order: SellInput = { side: 'sell', symbol: SYMBOL, qty: qtyForQuote(state, amt, closePx), max_slippage_bps: MAX_SLIPPAGE_BPS };
+        const order: SellInput = { side: 'sell', symbol: SYMBOL, qty: sellQtyFor(state, amt, closePx, heldQty), max_slippage_bps: MAX_SLIPPAGE_BPS };
         return [order];
       }
     }
@@ -182,7 +210,7 @@ await runBars({
         if (!canSell) return null;
         paceNext = 'buy';
         pendingKind = 'pace';
-        return { side: 'sell', symbol: SYMBOL, qty: qtyForQuote(state, PACE_AMT, closePx), max_slippage_bps: MAX_SLIPPAGE_BPS };
+        return { side: 'sell', symbol: SYMBOL, qty: sellQtyFor(state, PACE_AMT, closePx, heldQty), max_slippage_bps: MAX_SLIPPAGE_BPS };
       };
       const tryBuy = (): BuyInput | null => {
         if (!canBuy) return null;
